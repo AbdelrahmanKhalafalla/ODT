@@ -1,37 +1,26 @@
 """
-Gymnasium environment for beam tracking with adaptive measurement overhead
-on DeepSense 6G Sc31-34 (action space A: the agent chooses only the budget).
+beam_env.py -- Overhead-aware beam tracking environment (DeepSense Sc31-34)
 
-One episode = one drive. At each step the agent picks a measurement budget
-k from `budgets`:
-    k = 1      monitor the previous serving beam
-    k = 3, 5   local search: window of k beams centred on the previous beam
-               (shifted, not truncated, at the codebook edges)
-    k = 64     full sweep
-The strongest measured beam becomes the serving beam.
+Design:
+  * Skill:    keep the serving beam aligned while measuring as few of the
+              64 beams as possible; generalise across scenarios.
+  * Obs:      partial observability -- the agent only sees beams it measured.
+              History is carried in the observation (last-known power + age
+              per beam) so DQN/PPO can work without frame stacking.
+  * Actions:  Discrete(4)  -> 0: monitor (k=1), 1: local +-1 (k=3),
+                              2: local +-2 (k=5), 3: full sweep (k=64)
+              After measuring, the env switches to the strongest measured beam.
+  * Reward:   r = -delta_dB - lam * k / 64
+              delta_dB = P_best(dB) - P_selected(dB)  (oracle used in reward only)
+  * Episode:  one drive = one episode, starts with a full sweep,
+              ends with truncated=True when the drive data runs out.
+  * Localization is NOT in the reward: the true position is returned in
+    `info["position"]` as a label for an auxiliary prediction head.
 
-Reward:  r_t = -Delta_t - lam * k_t / 64,
-         Delta_t = 10 log10(P_best,t / P_serving,t)   [dB, >= 0]
-
-Observation (flat, float32), built from what the agent measured at the step
-just played:
-    meas_db  (64)  normalised dB power of measured beams, 0 elsewhere
-    mask     (64)  1 for measured beams
-    prev_k   (len(budgets))  one-hot of the budget just used
-    tau      (1)   steps since last full sweep / TAU_CAP, clipped to 1
-    prev_b   (1)   serving beam / 63
-GPS is never in the observation; the position label is in info["pos"].
-
-Usage:
-    from data import load_scenarios, load_split
-    from beam_env import BeamTrackingEnv, power_stats
-    drives = load_scenarios([31, 32, 33, 34])
-    train, test = load_split(drives)
-    mu, sigma = power_stats(train)
-    env = BeamTrackingEnv(train, mu=mu, sigma=sigma)
-
-Run directly for the environment checks:
-    python beam_env.py
+Expected input: a list of drives, each a dict with
+    "power":    np.ndarray (T, 64)  beam powers, linear scale, NaNs already interpolated
+    "position": np.ndarray (T, 2)   user position label (e.g. metres)  [optional]
+Build this list from your own data.py loader.
 """
 
 import numpy as np
@@ -39,205 +28,162 @@ import gymnasium as gym
 from gymnasium import spaces
 
 N_BEAMS = 64
-TAU_CAP = 50.0
-OBS_CLIP = 10.0   # normalised dB values are clipped to +/- OBS_CLIP
+K_PER_ACTION = (1, 3, 5, 64)          # beams measured for actions 0..3
+HALF_WIDTH = (0, 1, 2, None)          # search half-width around current beam
+EPS = 1e-12
 
 
-def power_stats(drives):
-    """Mean and std of beam power in dB over all samples of the given drives.
-    Compute on TRAINING drives only and pass to every env (train and test)."""
-    db = np.concatenate([10 * np.log10(d["powers"].astype(np.float64)).ravel()
-                         for d in drives])
-    return float(db.mean()), float(db.std())
-
-
-def measure_set(prev_beam, k, n_beams=N_BEAMS):
-    """Beam indices measured with budget k around prev_beam.
-    The window is shifted at the edges so exactly k beams are measured."""
-    if k >= n_beams:
-        return np.arange(n_beams)
-    if k == 1:
-        return np.array([prev_beam])
-    start = prev_beam - k // 2
-    start = min(max(start, 0), n_beams - k)
-    return np.arange(start, start + k)
+def to_db(p):
+    return 10.0 * np.log10(np.maximum(p, EPS))
 
 
 class BeamTrackingEnv(gym.Env):
     metadata = {"render_modes": []}
 
-    def __init__(self, drives, budgets=(1, 64), lam=1.0, outage_db=3.0,
-                 mu=None, sigma=None, random_drive=True):
+    def __init__(self, drives, lam=0.5, db_ref=None, db_scale=None,
+                 max_age=20, random_drive=True):
+        """
+        drives       : list of dicts (see module docstring)
+        lam          : overhead weight lambda in the reward
+        db_ref/scale : normalisation constants for powers in dB. Compute them
+                       on the TRAINING drives only and pass the same values to
+                       the test env (default: computed from `drives`).
+        max_age      : age (in steps) at which a stale measurement is capped
+        random_drive : True -> reset() picks a random drive;
+                       False -> cycles through drives in order (for evaluation)
+        """
         super().__init__()
-        if len(drives) == 0:
-            raise ValueError("no drives given")
+        assert len(drives) > 0
         self.drives = drives
-        self.budgets = tuple(int(b) for b in budgets)
         self.lam = float(lam)
-        self.outage_db = float(outage_db)
+        self.max_age = int(max_age)
         self.random_drive = random_drive
-        if mu is None or sigma is None:
-            mu, sigma = power_stats(drives)  # fine for train env; pass train stats to test env
-        self.mu, self.sigma = float(mu), float(sigma)
+        self._next_drive = 0
 
-        self.n_budgets = len(self.budgets)
-        self.obs_dim = 2 * N_BEAMS + self.n_budgets + 2
-        self.action_space = spaces.Discrete(self.n_budgets)
-        self.observation_space = spaces.Box(-OBS_CLIP, OBS_CLIP, (self.obs_dim,), np.float32)
+        if db_ref is None or db_scale is None:
+            all_db = np.concatenate([to_db(d["power"]).ravel() for d in drives])
+            db_ref = float(np.mean(all_db))
+            db_scale = float(np.std(all_db)) + EPS
+        self.db_ref, self.db_scale = db_ref, db_scale
 
-        self._next_drive = 0   # for sequential drive order (evaluation)
-        self.drive = None
+        self.action_space = spaces.Discrete(len(K_PER_ACTION))
+        # obs = [last-known power (64) | age (64) | current beam (1)
+        #        | steps since sweep (1) | last action one-hot (4)]
+        obs_dim = N_BEAMS + N_BEAMS + 1 + 1 + len(K_PER_ACTION)
+        self.observation_space = spaces.Box(-np.inf, np.inf, (obs_dim,), np.float32)
 
-    # ------------------------------------------------------------ internals
-    def _apply_measurement(self, k):
-        """Measure with budget k at the current step t; update state.
-        Returns (serving, best, delta_db)."""
-        p = self.powers[self.t]
-        beams = measure_set(self.prev_beam, k)
-        serving = int(beams[np.argmax(p[beams])])
-        best = int(np.argmax(p))
-        delta_db = float(10 * np.log10(p[best] / p[serving]))
+    # ------------------------------------------------------------------ helpers
+    def _measured_beams(self, action):
+        if action == 3:
+            return np.arange(N_BEAMS)
+        h = HALF_WIDTH[action]
+        lo, hi = max(0, self.beam - h), min(N_BEAMS - 1, self.beam + h)
+        return np.arange(lo, hi + 1)
 
-        self.meas_db[:] = 0.0
-        self.mask[:] = 0.0
-        self.meas_db[beams] = np.clip((10 * np.log10(p[beams]) - self.mu) / self.sigma,
-                                      -OBS_CLIP, OBS_CLIP)
-        self.mask[beams] = 1.0
-        self.prev_k = k
-        self.prev_beam = serving
-        self.tau = 0 if k >= N_BEAMS else self.tau + 1
-        return serving, best, delta_db
+    def _measure(self, beams):
+        p_db = to_db(self.power[self.t, beams])
+        self.known_db[beams] = p_db
+        self.age += 1
+        self.age[beams] = 0
+        self.beam = int(beams[np.argmax(p_db)])
 
     def _obs(self):
-        k_onehot = np.zeros(self.n_budgets, np.float32)
-        k_onehot[self.budgets.index(self.prev_k)] = 1.0
+        known = np.where(np.isfinite(self.known_db),
+                         (self.known_db - self.db_ref) / self.db_scale, 0.0)
+        age = np.minimum(self.age, self.max_age) / self.max_age
+        last_a = np.zeros(len(K_PER_ACTION))
+        last_a[self.last_action] = 1.0
         return np.concatenate([
-            self.meas_db, self.mask, k_onehot,
-            [min(self.tau / TAU_CAP, 1.0)],
-            [self.prev_beam / (N_BEAMS - 1)],
+            known, age,
+            [self.beam / (N_BEAMS - 1)],
+            [min(self.since_sweep, self.max_age) / self.max_age],
+            last_a,
         ]).astype(np.float32)
 
-    # ------------------------------------------------------------ gym API
+    def _info(self, k, delta_db):
+        oracle = int(np.argmax(self.power[self.t]))
+        info = {"t": self.t, "drive": self.drive_idx, "k": k,
+                "beam": self.beam, "oracle_beam": oracle,
+                "delta_db": delta_db, "top1": self.beam == oracle}
+        if "position" in self.drive:
+            info["position"] = np.array(self.drive["position"][self.t], dtype=np.float64)
+        return info
+
+    # --------------------------------------------------------------------- API
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
-        options = options or {}
-        if "drive_idx" in options:
-            idx = int(options["drive_idx"])
+        if options and "drive" in options:
+            self.drive_idx = int(options["drive"])
         elif self.random_drive:
-            idx = int(self.np_random.integers(len(self.drives)))
+            self.drive_idx = int(self.np_random.integers(len(self.drives)))
         else:
-            idx = self._next_drive
+            self.drive_idx = self._next_drive
             self._next_drive = (self._next_drive + 1) % len(self.drives)
-        self.drive_idx = idx
-        self.drive = self.drives[idx]
-        self.powers = self.drive["powers"]
-        self.T = len(self.powers)
 
-        self.meas_db = np.zeros(N_BEAMS, np.float32)
-        self.mask = np.zeros(N_BEAMS, np.float32)
-        self.prev_beam = 0
-        self.tau = 0
+        self.drive = self.drives[self.drive_idx]
+        self.power = np.asarray(self.drive["power"], dtype=np.float64)
+        self.T = self.power.shape[0]
+        assert self.T >= 2 and self.power.shape[1] == N_BEAMS
 
-        # forced initial sweep at t = 0 (not an agent action, not rewarded);
-        # the agent's first decision is for t = 1
         self.t = 0
-        if N_BEAMS not in self.budgets:
-            raise ValueError("budgets must include 64 for the initial sweep")
-        self._apply_measurement(N_BEAMS)
-        self.t = 1
-        info = {"scenario": self.drive["scenario"], "uid": self.drive["uid"],
-                "T": self.T, "pos": self.drive["pos"][0].copy()}
-        return self._obs(), info
+        self.beam = 0
+        self.known_db = np.full(N_BEAMS, np.nan)
+        self.age = np.full(N_BEAMS, self.max_age, dtype=np.int64)
+        self._measure(np.arange(N_BEAMS))          # initial full sweep
+        self.since_sweep = 0
+        self.last_action = 3
+        return self._obs(), self._info(N_BEAMS, 0.0)
 
     def step(self, action):
-        if self.drive is None:
-            raise RuntimeError("call reset() first")
-        if self.t >= self.T:
-            raise RuntimeError("episode has ended; call reset()")
-        k = self.budgets[int(action)]
-        t = self.t
-        serving, best, delta_db = self._apply_measurement(k)
+        action = int(action)
+        assert self.action_space.contains(action)
+        self.t += 1                                 # move to next time slot
+
+        beams = self._measured_beams(action)        # around beam from t-1
+        self._measure(beams)                        # switch to best measured
+        k = len(beams)
+        self.since_sweep = 0 if action == 3 else self.since_sweep + 1
+        self.last_action = action
+
+        best_db = to_db(self.power[self.t].max())
+        sel_db = to_db(self.power[self.t, self.beam])
+        delta_db = float(best_db - sel_db)
         reward = -delta_db - self.lam * k / N_BEAMS
 
-        info = {"t": t, "k": k, "serving": serving, "best": best,
-                "delta_db": delta_db, "outage": delta_db > self.outage_db,
-                "pos": self.drive["pos"][t].copy(), "scenario": self.drive["scenario"],
-                "uid": self.drive["uid"]}
-        self.t += 1
-        terminated = self.t >= self.T
-        return self._obs(), float(reward), terminated, False, info
+        terminated = False                          # no failure state
+        truncated = self.t >= self.T - 1            # drive data ran out
+        return self._obs(), float(reward), terminated, truncated, self._info(k, delta_db)
 
 
-# ---------------------------------------------------------------- checks
-def run_policy(env, policy, drive_indices):
-    """Play every drive in drive_indices with policy(obs, env) -> action.
-    Returns a list of per-step info dicts with the reward added."""
-    log = []
-    for i in drive_indices:
-        obs, _ = env.reset(options={"drive_idx": i})
-        done = False
-        while not done:
-            a = policy(obs, env)
-            obs, r, done, _, info = env.step(a)
-            info["reward"] = r
-            log.append(info)
-    return log
-
-
-def _per_scenario(log, key):
-    out = {}
-    for s in sorted({x["scenario"] for x in log}):
-        out[s] = float(np.mean([x[key] for x in log if x["scenario"] == s]))
-    return out
-
-
-def run_checks(drives, budgets=(1, 64), lam=1.0):
+# ------------------------------------------------------------------ quick test
+if __name__ == "__main__":
     from gymnasium.utils.env_checker import check_env
+
     rng = np.random.default_rng(0)
 
-    # 0. measure_set
-    assert list(measure_set(22, 3)) == [21, 22, 23]
-    assert list(measure_set(0, 3)) == [0, 1, 2]
-    assert list(measure_set(63, 5)) == [59, 60, 61, 62, 63]
-    assert list(measure_set(10, 1)) == [10]
-    assert len(measure_set(5, 64)) == 64
-    print("0. measure_set: ok")
+    def fake_drive(T=80):
+        centre = np.clip(np.cumsum(rng.normal(0.4, 0.6, T)) + 10, 0, 63)
+        b = np.arange(N_BEAMS)
+        p = np.exp(-0.5 * ((b[None] - centre[:, None]) / 2.0) ** 2) + 1e-3
+        return {"power": p * rng.uniform(0.8, 1.2, p.shape),
+                "position": rng.normal(size=(T, 2))}
 
-    env = BeamTrackingEnv(drives, budgets=budgets, lam=lam)
-    check_env(env.unwrapped, skip_render_check=True)
-    print("1. check_env: ok")
+    drives = [fake_drive() for _ in range(5)]
+    env = BeamTrackingEnv(drives, lam=0.5)
+    check_env(env, skip_render_check=True)
+    print("check_env passed")
 
-    idx = range(len(drives))
-    sweep_a = budgets.index(64)
-    mon_a = budgets.index(1)
-
-    log = run_policy(env, lambda o, e: sweep_a, idx)
-    d = np.array([x["delta_db"] for x in log])
-    r = np.array([x["reward"] for x in log])
-    assert np.allclose(d, 0), "sweep should give Delta = 0"
-    assert np.allclose(r, -lam), "sweep should give r = -lam"
-    print(f"2. always sweep: Delta = 0 on all {len(d)} steps, r = {-lam}: ok")
-
-    log = run_policy(env, lambda o, e: mon_a, idx)
-    print("3. always monitor (mean Delta dB, outage fraction) per scenario:")
-    dm, om = _per_scenario(log, "delta_db"), _per_scenario(log, "outage")
-    for s in dm:
-        print(f"   scenario {s}: Delta {dm[s]:.2f} dB, outage {om[s]:.3f}")
-
-    log = run_policy(env, lambda o, e: int(rng.integers(len(budgets))), idx)
-    dr = _per_scenario(log, "delta_db")
-    ks = np.array([x["k"] for x in log])
-    print("4. random budgets (mean Delta dB) per scenario: "
-          + ", ".join(f"{s}: {v:.2f}" for s, v in dr.items()))
-    print(f"   beams measured per step {ks.mean():.1f} "
-          f"(expected {np.mean(budgets):.1f}), total {ks.sum()}")
-    for s in dr:
-        assert dr[s] <= dm[s] + 1e-9, f"scenario {s}: random worse than monitor"
-    print("all environment checks passed")
-
-
-if __name__ == "__main__":
-    from Data import load_scenarios, load_split
-    drives = load_scenarios([31, 32, 33, 34])
-    train, test = load_split(drives)
-    run_checks(train)
+    for name, policy in [("always monitor", lambda: 0), ("local +-1", lambda: 1),
+                         ("always sweep", lambda: 3),
+                         ("random", lambda: env.action_space.sample())]:
+        R, dl, ks, hits, n = 0, 0, 0, 0, 0
+        for d in range(len(drives)):
+            env.reset(options={"drive": d})
+            done = False
+            while not done:
+                _, r, term, trunc, info = env.step(policy())
+                R += r; dl += info["delta_db"]; ks += info["k"]
+                hits += info["top1"]; n += 1
+                done = term or trunc
+        print(f"{name:15s} reward/step={R/n:7.3f}  dB loss={dl/n:6.2f}  "
+              f"beams/step={ks/n:5.1f}  top1={hits/n:.2f}")
